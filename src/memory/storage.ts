@@ -133,9 +133,13 @@ export class MemoryStorage {
    */
   private ftsAvailable = false;
 
+  /** Wait up to 5s on SQLITE_BUSY instead of failing immediately under multi-session load. */
+  private static readonly SQLITE_BUSY_TIMEOUT_MS = 5000;
+
   constructor(dbPath: string) {
     this.retrievalMode = (process.env.CLAUDE_RECALL_RETRIEVAL || 'like').trim().toLowerCase();
-    this.db = new Database(dbPath);
+    this.db = new Database(dbPath, { timeout: MemoryStorage.SQLITE_BUSY_TIMEOUT_MS });
+    this.db.pragma(`busy_timeout = ${MemoryStorage.SQLITE_BUSY_TIMEOUT_MS}`);
     // Enable WAL mode for better concurrency and to ensure writes are visible
     this.db.pragma('journal_mode = WAL');
     // Ensure changes are synced to disk
