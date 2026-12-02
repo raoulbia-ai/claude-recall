@@ -6,7 +6,7 @@ import { LoggingService } from './logging';
 import { MemoryRetrieval } from '../core/retrieval';
 import { Memory } from '../memory/storage';
 import { pruneOutcomeData, telemetryRetentionDays } from './outcome-storage';
-import { tableColumns } from './sqlite-tables';
+import { openSqlite, tableColumns } from './sqlite-tables';
 
 export interface CompactionConfig {
   autoCompact: boolean;
@@ -61,16 +61,8 @@ export class DatabaseManager {
 
   /** Shortest gap between two automatic compactions. */
   private static readonly DEFAULT_COMPACTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
-  /** Wait up to 5s on SQLITE_BUSY under multi-session load. */
-  private static readonly SQLITE_BUSY_TIMEOUT_MS = 5000;
   /** Stale lock ceiling: a compaction lock older than 10 min is treated as abandoned. */
   private static readonly COMPACT_LOCK_STALE_MS = 10 * 60 * 1000;
-
-  private openDb(dbPath: string, readonly: boolean): Database.Database {
-    const db = new Database(dbPath, { readonly, timeout: DatabaseManager.SQLITE_BUSY_TIMEOUT_MS });
-    db.pragma(`busy_timeout = ${DatabaseManager.SQLITE_BUSY_TIMEOUT_MS}`);
-    return db;
-  }
 
   /**
    * Acquire an atomic exclusive lock file (`O_CREAT | O_EXCL`) around compaction
@@ -174,7 +166,7 @@ export class DatabaseManager {
       }
       
       // Check memory count threshold
-      const db = this.openDb(dbPath, true);
+      const db = openSqlite(dbPath, { readonly: true });
       const countResult = db.prepare('SELECT COUNT(*) as count FROM memories').get() as any;
       db.close();
       
@@ -231,20 +223,20 @@ export class DatabaseManager {
         emit(`🔄 Created backup at ${backupPath}`);
       }
       
-      const db = this.openDb(dbPath, dryRun);
+      const db = openSqlite(dbPath, { readonly: dryRun });
       
       if (!dryRun) {
         db.pragma('journal_mode = WAL');
       }
       
       // 1. Deduplicate identical memories
-      const dedupeResult = this.deduplicateMemories(db, dryRun, quiet);
+      const dedupeResult = this.deduplicateMemories(db, dryRun, emit);
       deduplicatedCount = dedupeResult;
       
       // 2. Prune memory types that grow without bound, strongest kept
-      removedCount += this.pruneByType(db, 'tool-use', config.retention.toolUse, dryRun, quiet);
-      removedCount += this.pruneByType(db, 'correction', config.retention.corrections, dryRun, quiet);
-      removedCount += this.pruneByType(db, 'failure', config.retention.failures, dryRun, quiet);
+      removedCount += this.pruneByType(db, 'tool-use', config.retention.toolUse, dryRun, emit);
+      removedCount += this.pruneByType(db, 'correction', config.retention.corrections, dryRun, emit);
+      removedCount += this.pruneByType(db, 'failure', config.retention.failures, dryRun, emit);
 
       // 3. Prune the outcome tables past their retention window — the same
       //    pass the hooks run, so there is one window, not two.
@@ -334,7 +326,7 @@ export class DatabaseManager {
     // single committed view (WAL included) under proper locking and writes a
     // fresh, defragmented database. Available since SQLite 3.27 (2019); older
     // engines fall back to the online backup API, which is also snapshot-correct.
-    const source = this.openDb(dbPath, true);
+    const source = openSqlite(dbPath, { readonly: true });
     try {
       try {
         source.exec(`VACUUM INTO ${this.quoteSqlString(backupPath)}`);
@@ -384,7 +376,7 @@ export class DatabaseManager {
   private integrityVerdict(dbPath: string): string {
     let db: Database.Database | undefined;
     try {
-      db = this.openDb(dbPath, true);
+      db = openSqlite(dbPath, { readonly: true });
       const rows = db.pragma('integrity_check(1)') as Array<{ integrity_check: string }>;
       const first = rows?.[0]?.integrity_check ?? 'no result';
       return first === 'ok' ? 'ok' : first;
@@ -427,7 +419,11 @@ export class DatabaseManager {
   /**
    * Deduplicate identical memories
    */
-  private deduplicateMemories(db: Database.Database, dryRun: boolean, quiet: boolean = false): number {
+  private deduplicateMemories(
+    db: Database.Database,
+    dryRun: boolean,
+    emit: (msg: string) => void = console.error,
+  ): number {
     try {
       let totalRemoved = 0;
 
@@ -477,9 +473,9 @@ export class DatabaseManager {
       }
 
       this.logger.info('DatabaseManager', `Deduplicated ${totalRemoved} memories`);
-      if (totalRemoved > 0 && !dryRun && !quiet) {
+      if (totalRemoved > 0 && !dryRun) {
         // stderr — this can run inside the MCP server, stdout is JSON-RPC
-        console.error(`🔄 Deduplicated ${totalRemoved} identical memories`);
+        emit(`🔄 Deduplicated ${totalRemoved} identical memories`);
       }
       return totalRemoved;
 
@@ -506,7 +502,13 @@ export class DatabaseManager {
    * preference_key requirement, which nothing ever wrote, so that retention
    * had never fired.
    */
-  private pruneByType(db: Database.Database, type: string, keepCount: number, dryRun: boolean, quiet: boolean = false): number {
+  private pruneByType(
+    db: Database.Database,
+    type: string,
+    keepCount: number,
+    dryRun: boolean,
+    emit: (msg: string) => void = console.error,
+  ): number {
     // -1 keeps all. So does a cap that did not parse: NaN must never reach the
     // slice below, where it would read as zero.
     if (!(keepCount >= 0)) return 0;
@@ -550,9 +552,9 @@ export class DatabaseManager {
         `Pruned ${toRemove.length} weak '${type}' memories (kept ${rows.length - toRemove.length}, `
         + `${rows.length - removable.length} protected as confirmed)`,
       );
-      if (toRemove.length > 0 && !dryRun && !quiet) {
+      if (toRemove.length > 0 && !dryRun) {
         // stderr — this can run inside the MCP server, stdout is JSON-RPC
-        console.error(`🔄 Pruned ${toRemove.length} weak ${type} memories`);
+        emit(`🔄 Pruned ${toRemove.length} weak ${type} memories`);
       }
       return toRemove.length;
 
@@ -616,7 +618,7 @@ export class DatabaseManager {
     const dbPath = this.config.getDatabasePath();
     const stats = fs.statSync(dbPath);
     
-    const db = this.openDb(dbPath, true);
+    const db = openSqlite(dbPath, { readonly: true });
     
     const totalResult = db.prepare('SELECT COUNT(*) as count FROM memories').get() as any;
     const typeResults = db.prepare('SELECT type, COUNT(*) as count FROM memories GROUP BY type').all() as any[];
