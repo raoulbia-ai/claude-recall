@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.5] - 2026-12-03
+
+### Fixed
+
+- Two sessions starting at the same moment no longer run automatic compaction on the same database at once. Compaction now takes an exclusive `.compaction.lock` next to the database and re-checks whether it is still due once it has the lock. A lock left behind for more than 10 minutes is treated as abandoned. (#171, thanks @axelbaumlisto)
+- Automatic compaction in the background no longer prints to stderr, which wrote across Pi's prompt. It logs to the Claude Recall log instead. `claude-recall compact` still prints its progress.
+- The integrity check before compaction stops at the first problem instead of listing every one.
+
 ## [0.52.4] - 2026-11-25
 
 ### Changed
