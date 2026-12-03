@@ -6,7 +6,7 @@ import { LoggingService } from './logging';
 import { MemoryRetrieval } from '../core/retrieval';
 import { Memory } from '../memory/storage';
 import { pruneOutcomeData, telemetryRetentionDays } from './outcome-storage';
-import { tableColumns } from './sqlite-tables';
+import { openSqlite, tableColumns } from './sqlite-tables';
 
 export interface CompactionConfig {
   autoCompact: boolean;
@@ -61,15 +61,59 @@ export class DatabaseManager {
 
   /** Shortest gap between two automatic compactions. */
   private static readonly DEFAULT_COMPACTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  /** Stale lock ceiling: a compaction lock older than 10 min is treated as abandoned. */
+  private static readonly COMPACT_LOCK_STALE_MS = 10 * 60 * 1000;
+
+  /**
+   * Acquire an atomic exclusive lock file (`O_CREAT | O_EXCL`) around compaction
+   * so two simultaneously starting sessions cannot both run backup + DELETE +
+   * VACUUM against the same SQLite database. Stale locks left by crashed
+   * processes (older than `COMPACT_LOCK_STALE_MS`) are cleared once and retried.
+   */
+  private acquireCompactionLock(dbPath: string): (() => void) | null {
+    const lockPath = path.join(path.dirname(dbPath), '.compaction.lock');
+    const tryCreate = (): boolean => {
+      try {
+        const fd = fs.openSync(lockPath, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, `${process.pid}\n${new Date().toISOString()}\n`);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return true;
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') throw err;
+        return false;
+      }
+    };
+
+    if (!tryCreate()) {
+      try {
+        const ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+        if (ageMs < DatabaseManager.COMPACT_LOCK_STALE_MS) return null;
+        fs.unlinkSync(lockPath);
+      } catch {
+        return null;
+      }
+      if (!tryCreate()) return null;
+    }
+
+    return () => {
+      try { fs.unlinkSync(lockPath); } catch { /* best effort */ }
+    };
+  }
 
   /**
    * Compact if the thresholds say so and the last run is old enough.
    *
    * The throttle matters: `compactThreshold` defaults to 10MB, so most working
    * databases are always over it, and compaction copies a backup and VACUUMs.
-   * Returns null when nothing ran; never throws.
+   * Serialised across concurrent processes via an exclusive lockfile, and
+   * silent on stderr so background runs inside a TUI host (Pi) never write
+   * raw diagnostics across the prompt. Returns null when nothing ran; never throws.
    */
   async compactIfDue(minIntervalMs: number = DatabaseManager.DEFAULT_COMPACTION_INTERVAL_MS): Promise<CompactionResult | null> {
+    let releaseLock: (() => void) | null = null;
     try {
       const dbPath = this.config.getDatabasePath();
       // A host that has never stored anything has nothing to compact, and
@@ -80,14 +124,23 @@ export class DatabaseManager {
       const lastRun = fs.existsSync(marker) ? fs.statSync(marker).mtimeMs : 0;
       if (Date.now() - lastRun < minIntervalMs) return null;
 
+      releaseLock = this.acquireCompactionLock(dbPath);
+      if (!releaseLock) return null;
+
+      // Re-check marker after acquiring the lock: a peer may have just finished.
+      const freshLastRun = fs.existsSync(marker) ? fs.statSync(marker).mtimeMs : 0;
+      if (Date.now() - freshLastRun < minIntervalMs) return null;
+
       if (!(await this.shouldCompact())) return null;
 
-      const result = await this.compact();
+      const result = await this.compact(false, { quiet: true });
       fs.writeFileSync(marker, new Date().toISOString());
       return result;
     } catch (error) {
       this.logger.error('DatabaseManager', 'Automatic compaction failed', error);
       return null;
+    } finally {
+      if (releaseLock) releaseLock();
     }
   }
 
@@ -113,7 +166,7 @@ export class DatabaseManager {
       }
       
       // Check memory count threshold
-      const db = new Database(dbPath, { readonly: true });
+      const db = openSqlite(dbPath, { readonly: true });
       const countResult = db.prepare('SELECT COUNT(*) as count FROM memories').get() as any;
       db.close();
       
@@ -132,10 +185,14 @@ export class DatabaseManager {
   /**
    * Perform database compaction
    */
-  async compact(dryRun: boolean = false): Promise<CompactionResult> {
+  async compact(dryRun: boolean = false, options: { quiet?: boolean } = {}): Promise<CompactionResult> {
     const startTime = Date.now();
     const dbPath = this.config.getDatabasePath();
     const config = this.getCompactionConfig();
+    const quiet = options.quiet === true;
+    const emit = (msg: string): void => {
+      if (!quiet) console.error(msg);
+    };
     
     // Get initial size
     const beforeStats = fs.statSync(dbPath);
@@ -154,8 +211,8 @@ export class DatabaseManager {
       const health = this.integrityVerdict(dbPath);
       if (health !== 'ok') {
         this.logger.error('DatabaseManager', `Skipping compaction: integrity check failed (${health})`);
-        console.error(`⚠️  Skipping compaction — integrity check failed: ${health}`);
-        console.error('   Recover the database before compacting; the file was left untouched.');
+        emit(`⚠️  Skipping compaction — integrity check failed: ${health}`);
+        emit('   Recover the database before compacting; the file was left untouched.');
         throw new Error(`Database failed integrity check: ${health}`);
       }
 
@@ -163,23 +220,23 @@ export class DatabaseManager {
       if (!dryRun) {
         backupPath = await this.createBackup();
         this.logger.info('DatabaseManager', `Created backup at ${backupPath}`);
-        console.error(`🔄 Created backup at ${backupPath}`);
+        emit(`🔄 Created backup at ${backupPath}`);
       }
       
-      const db = new Database(dbPath, { readonly: dryRun });
+      const db = openSqlite(dbPath, { readonly: dryRun });
       
       if (!dryRun) {
         db.pragma('journal_mode = WAL');
       }
       
       // 1. Deduplicate identical memories
-      const dedupeResult = this.deduplicateMemories(db, dryRun);
+      const dedupeResult = this.deduplicateMemories(db, dryRun, emit);
       deduplicatedCount = dedupeResult;
       
       // 2. Prune memory types that grow without bound, strongest kept
-      removedCount += this.pruneByType(db, 'tool-use', config.retention.toolUse, dryRun);
-      removedCount += this.pruneByType(db, 'correction', config.retention.corrections, dryRun);
-      removedCount += this.pruneByType(db, 'failure', config.retention.failures, dryRun);
+      removedCount += this.pruneByType(db, 'tool-use', config.retention.toolUse, dryRun, emit);
+      removedCount += this.pruneByType(db, 'correction', config.retention.corrections, dryRun, emit);
+      removedCount += this.pruneByType(db, 'failure', config.retention.failures, dryRun, emit);
 
       // 3. Prune the outcome tables past their retention window — the same
       //    pass the hooks run, so there is one window, not two.
@@ -192,7 +249,7 @@ export class DatabaseManager {
       if (prunedRows > 0) {
         removedCount += prunedRows;
         this.logger.info('DatabaseManager', `Pruned ${prunedRows} outcome rows`, pruned);
-        if (!dryRun) console.error(`🔄 Pruned ${prunedRows} outcome rows`);
+        if (!dryRun) emit(`🔄 Pruned ${prunedRows} outcome rows`);
       }
 
       // 3b. Change history past its retention window (default a year)
@@ -201,7 +258,7 @@ export class DatabaseManager {
       // 4. Run VACUUM to reclaim space (only if not dry run)
       if (!dryRun) {
         this.logger.info('DatabaseManager', 'Running VACUUM to reclaim space...');
-        console.error('🗜️  Compacting database...');
+        emit('🗜️  Compacting database...');
         db.exec('VACUUM');
       }
       
@@ -231,7 +288,7 @@ export class DatabaseManager {
       });
       
       if (!dryRun && savedBytes > 0) {
-        console.error(`✅ Database compacted, saved ${savedMB}MB`);
+        emit(`✅ Database compacted, saved ${savedMB}MB`);
       }
       
       return result;
@@ -269,7 +326,7 @@ export class DatabaseManager {
     // single committed view (WAL included) under proper locking and writes a
     // fresh, defragmented database. Available since SQLite 3.27 (2019); older
     // engines fall back to the online backup API, which is also snapshot-correct.
-    const source = new Database(dbPath, { readonly: true });
+    const source = openSqlite(dbPath, { readonly: true });
     try {
       try {
         source.exec(`VACUUM INTO ${this.quoteSqlString(backupPath)}`);
@@ -319,8 +376,8 @@ export class DatabaseManager {
   private integrityVerdict(dbPath: string): string {
     let db: Database.Database | undefined;
     try {
-      db = new Database(dbPath, { readonly: true });
-      const rows = db.pragma('integrity_check') as Array<{ integrity_check: string }>;
+      db = openSqlite(dbPath, { readonly: true });
+      const rows = db.pragma('integrity_check(1)') as Array<{ integrity_check: string }>;
       const first = rows?.[0]?.integrity_check ?? 'no result';
       return first === 'ok' ? 'ok' : first;
     } catch (error) {
@@ -362,7 +419,11 @@ export class DatabaseManager {
   /**
    * Deduplicate identical memories
    */
-  private deduplicateMemories(db: Database.Database, dryRun: boolean): number {
+  private deduplicateMemories(
+    db: Database.Database,
+    dryRun: boolean,
+    emit: (msg: string) => void = console.error,
+  ): number {
     try {
       let totalRemoved = 0;
 
@@ -414,7 +475,7 @@ export class DatabaseManager {
       this.logger.info('DatabaseManager', `Deduplicated ${totalRemoved} memories`);
       if (totalRemoved > 0 && !dryRun) {
         // stderr — this can run inside the MCP server, stdout is JSON-RPC
-        console.error(`🔄 Deduplicated ${totalRemoved} identical memories`);
+        emit(`🔄 Deduplicated ${totalRemoved} identical memories`);
       }
       return totalRemoved;
 
@@ -441,7 +502,13 @@ export class DatabaseManager {
    * preference_key requirement, which nothing ever wrote, so that retention
    * had never fired.
    */
-  private pruneByType(db: Database.Database, type: string, keepCount: number, dryRun: boolean): number {
+  private pruneByType(
+    db: Database.Database,
+    type: string,
+    keepCount: number,
+    dryRun: boolean,
+    emit: (msg: string) => void = console.error,
+  ): number {
     // -1 keeps all. So does a cap that did not parse: NaN must never reach the
     // slice below, where it would read as zero.
     if (!(keepCount >= 0)) return 0;
@@ -487,7 +554,7 @@ export class DatabaseManager {
       );
       if (toRemove.length > 0 && !dryRun) {
         // stderr — this can run inside the MCP server, stdout is JSON-RPC
-        console.error(`🔄 Pruned ${toRemove.length} weak ${type} memories`);
+        emit(`🔄 Pruned ${toRemove.length} weak ${type} memories`);
       }
       return toRemove.length;
 
@@ -551,7 +618,7 @@ export class DatabaseManager {
     const dbPath = this.config.getDatabasePath();
     const stats = fs.statSync(dbPath);
     
-    const db = new Database(dbPath, { readonly: true });
+    const db = openSqlite(dbPath, { readonly: true });
     
     const totalResult = db.prepare('SELECT COUNT(*) as count FROM memories').get() as any;
     const typeResults = db.prepare('SELECT type, COUNT(*) as count FROM memories GROUP BY type').all() as any[];

@@ -173,4 +173,41 @@ describe('backup integrity', () => {
     expect(fs.existsSync(keeper)).toBe(true);
     expect(backups()).toEqual(['claude-recall-known-good.db']);
   });
+
+  it('compactIfDue skips when another process holds .compaction.lock', async () => {
+    const lockPath = path.join(dir, '.compaction.lock');
+    fs.writeFileSync(lockPath, '99999\n2026-12-02T00:00:00.000Z\n', { mode: 0o600 });
+
+    const res = await DatabaseManager.getInstance().compactIfDue(0);
+    expect(res).toBeNull();
+    expect(backups()).toHaveLength(0);
+    // Live lock owned by a peer must remain untouched.
+    expect(fs.existsSync(lockPath)).toBe(true);
+  });
+
+  it('compactIfDue reclaims a stale .compaction.lock and cleans it up afterwards', async () => {
+    const lockPath = path.join(dir, '.compaction.lock');
+    fs.writeFileSync(lockPath, '99999\nstale\n', { mode: 0o600 });
+    const stale = new Date(Date.now() - 15 * 60 * 1000);
+    fs.utimesSync(lockPath, stale, stale);
+
+    const res = await DatabaseManager.getInstance().compactIfDue(0);
+    expect(res).not.toBeNull();
+    expect(backups()).toHaveLength(1);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it('compactIfDue stays silent on stderr even when integrity check fails', async () => {
+    const errSpy = console.error as jest.Mock;
+    errSpy.mockClear();
+
+    const bytes = fs.readFileSync(dbPath);
+    bytes.fill(0x5a, 4096, 4096 + 512);
+    fs.writeFileSync(dbPath, bytes);
+
+    const res = await DatabaseManager.getInstance().compactIfDue(0);
+    expect(res).toBeNull();
+    expect(errSpy).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(dir, '.compaction.lock'))).toBe(false);
+  });
 });

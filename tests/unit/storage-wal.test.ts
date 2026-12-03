@@ -41,6 +41,16 @@ describe('MemoryStorage WAL lifecycle (#4)', () => {
     }
   });
 
+  it('sets busy_timeout for multi-session concurrency', () => {
+    const storage = new MemoryStorage(dbPath);
+    try {
+      const timeout = storage.getDatabase().pragma('busy_timeout', { simple: true });
+      expect(timeout).toBe(5000);
+    } finally {
+      storage.close();
+    }
+  });
+
   it('truncates the WAL on close (no lingering -wal bytes)', () => {
     const storage = new MemoryStorage(dbPath);
     for (let i = 0; i < 50; i++) {

@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { openSqlite } from '../services/sqlite-tables';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -135,7 +136,7 @@ export class MemoryStorage {
 
   constructor(dbPath: string) {
     this.retrievalMode = (process.env.CLAUDE_RECALL_RETRIEVAL || 'like').trim().toLowerCase();
-    this.db = new Database(dbPath);
+    this.db = openSqlite(dbPath);
     // Enable WAL mode for better concurrency and to ensure writes are visible
     this.db.pragma('journal_mode = WAL');
     // Ensure changes are synced to disk

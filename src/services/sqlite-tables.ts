@@ -9,6 +9,23 @@
 
 import Database from 'better-sqlite3';
 
+/** Wait up to 5s on SQLITE_BUSY instead of failing immediately under multi-session load. */
+export const SQLITE_BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Open a `better-sqlite3` connection with a consistent `busy_timeout` so
+ * concurrent sessions and background maintenance wait instead of contending
+ * with immediate `SQLITE_BUSY`.
+ */
+export function openSqlite(dbPath: string, options: { readonly?: boolean } = {}): Database.Database {
+  const db = new Database(dbPath, {
+    readonly: options.readonly === true,
+    timeout: SQLITE_BUSY_TIMEOUT_MS,
+  });
+  db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  return db;
+}
+
 /** Which of `names` exist as tables on this connection. */
 export function presentTables(db: Database.Database, names: string[]): Set<string> {
   if (names.length === 0) return new Set();
